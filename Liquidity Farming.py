@@ -8,7 +8,6 @@ Original file is located at
 """
 
 import requests
-import numpy as np
 from dataclasses import dataclass
 
 def fetch_market_from_slug(slug: str):
@@ -155,11 +154,11 @@ def Q_min(Q_one, Q_two, midpoint, c=3.0):
         return min(Q_one, Q_two)
 
 def recommend_quotes(midpoint, max_spread, size):
-    prices = np.linspace(
-        midpoint - max_spread / 100,
-        midpoint + max_spread / 100,
-        200
-    )
+    # Replace numpy.linspace with standard library
+    start = midpoint - max_spread / 100
+    end = midpoint + max_spread / 100
+    num_points = 200
+    prices = [start + (end - start) * i / (num_points - 1) for i in range(num_points)]
 
     scored = []
     for p in prices:

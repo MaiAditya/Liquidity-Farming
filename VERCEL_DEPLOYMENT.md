@@ -4,6 +4,8 @@
 
 ⚠️ **WebSocket Limitation**: Vercel serverless functions do not support WebSocket connections. The `/ws/realtime/{slug}` endpoint will not work on Vercel. Use the REST endpoint `/realtime/{slug}` for real-time snapshots instead.
 
+⚠️ **Size Optimization**: The deployment has been optimized by removing heavy dependencies (pandas, numpy, streamlit) that are not needed for the API. Only essential packages are included.
+
 ## Deployment Steps
 
 ### 1. Install Vercel CLI

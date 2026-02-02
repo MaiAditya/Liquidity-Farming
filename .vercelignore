@@ -25,3 +25,5 @@ coverage.xml
 streamlit_app.py
 check_rewards.py
 REALTIME_API_TESTING.md
+api.py
+requirements.txt
