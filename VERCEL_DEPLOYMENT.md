@@ -4,7 +4,12 @@
 
 ⚠️ **WebSocket Limitation**: Vercel serverless functions do not support WebSocket connections. The `/ws/realtime/{slug}` endpoint will not work on Vercel. Use the REST endpoint `/realtime/{slug}` for real-time snapshots instead.
 
-⚠️ **Size Optimization**: The deployment has been optimized by removing heavy dependencies (pandas, numpy, streamlit) that are not needed for the API. Only essential packages are included.
+⚠️ **Size Optimization**: The deployment has been optimized by:
+- Removing heavy dependencies (pandas, numpy, streamlit, uvicorn)
+- Replacing numpy.linspace with standard library
+- Using excludeFiles in vercel.json to exclude unnecessary files
+- Only including essential packages: fastapi, mangum, requests, pydantic
+- Total bundle size should be well under 250 MB
 
 ## Deployment Steps
 

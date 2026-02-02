@@ -1,10 +1,10 @@
 """
 Vercel serverless handler for FastAPI
 Note: WebSocket endpoints are not supported on Vercel serverless functions
+Optimized for minimal bundle size
 """
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict
 import sys
@@ -14,6 +14,7 @@ import requests
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+import json
 
 # Import the liquidity farming module
 current_dir = os.path.dirname(os.path.abspath(__file__))

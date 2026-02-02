@@ -25,5 +25,13 @@ coverage.xml
 streamlit_app.py
 check_rewards.py
 REALTIME_API_TESTING.md
+VERCEL_DEPLOYMENT.md
 api.py
-requirements.txt
+requirements-vercel.txt
+*.ipynb
+.DS_Store
+.vscode
+.idea
+*.swp
+*.swo
+*~
