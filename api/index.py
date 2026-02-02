@@ -12,22 +12,54 @@ import importlib.util
 import os
 import requests
 import time
+import glob
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 import json
 
-# Import the liquidity farming module
-current_dir = os.path.dirname(os.path.abspath(__file__))
-parent_dir = os.path.dirname(current_dir)
-# Handle both local and Vercel deployment paths
-liquidity_file = os.path.join(parent_dir, "Liquidity Farming.py")
-if not os.path.exists(liquidity_file):
-    # Try alternative path for Vercel
-    liquidity_file = os.path.join(os.getcwd(), "Liquidity Farming.py")
-spec = importlib.util.spec_from_file_location("liquidity_farming", liquidity_file)
-liquidity_farming = importlib.util.module_from_spec(spec)
-sys.modules["liquidity_farming"] = liquidity_farming
-spec.loader.exec_module(liquidity_farming)
+# Import the liquidity farming module with error handling
+try:
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(current_dir)
+    
+    # Try multiple paths for the Liquidity Farming.py file
+    possible_paths = [
+        os.path.join(parent_dir, "Liquidity Farming.py"),
+        os.path.join(os.getcwd(), "Liquidity Farming.py"),
+    ]
+    
+    liquidity_file = None
+    for path in possible_paths:
+        if os.path.exists(path):
+            liquidity_file = path
+            break
+    
+    if not liquidity_file:
+        # Try to find it recursively
+        for root, dirs, files in os.walk(parent_dir):
+            if "Liquidity Farming.py" in files:
+                liquidity_file = os.path.join(root, "Liquidity Farming.py")
+                break
+    
+    if not liquidity_file or not os.path.exists(liquidity_file):
+        raise FileNotFoundError(
+            f"Could not find 'Liquidity Farming.py'. "
+            f"Current dir: {os.getcwd()}, __file__: {__file__}, "
+            f"parent_dir: {parent_dir}, paths tried: {possible_paths}"
+        )
+    
+    spec = importlib.util.spec_from_file_location("liquidity_farming", liquidity_file)
+    liquidity_farming = importlib.util.module_from_spec(spec)
+    sys.modules["liquidity_farming"] = liquidity_farming
+    spec.loader.exec_module(liquidity_farming)
+except Exception as e:
+    # Store error for debugging
+    import_error = str(e)
+    import traceback
+    error_traceback = traceback.format_exc()
+    print(f"ERROR loading liquidity_farming: {import_error}")
+    print(error_traceback)
+    liquidity_farming = None
 
 app = FastAPI(title="Liquidity Farming API", version="1.0.0")
 
@@ -232,6 +264,11 @@ def root():
 @app.post("/analyze", response_model=AnalyzeResponse)
 def analyze_event_endpoint(request: AnalyzeRequest):
     """Analyze a Polymarket event by slug"""
+    if liquidity_farming is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Liquidity farming module not loaded. Check server logs."
+        )
     try:
         results, errors = analyze_event_api(request.slug)
         
@@ -398,12 +435,8 @@ def discover_top_events_endpoint(request: DiscoverEventsRequest):
         error_detail = f"Error discovering events: {str(e)}\n{traceback.format_exc()}"
         raise HTTPException(status_code=500, detail=error_detail)
 
-# Vercel serverless handler
-def handler(request):
-    """Vercel serverless function handler"""
-    from mangum import Mangum
-    handler = Mangum(app)
-    return handler(request)
+# Vercel serverless handler - Mangum adapter
+from mangum import Mangum
 
-# Export for Vercel
-__all__ = ["app", "handler"]
+# Create the ASGI handler
+handler = Mangum(app, lifespan="off")
