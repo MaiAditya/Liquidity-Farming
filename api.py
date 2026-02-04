@@ -1,7 +1,11 @@
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, TYPE_CHECKING
+from contextlib import asynccontextmanager
+
+if TYPE_CHECKING:
+    from typing import ForwardRef
 import sys
 import importlib.util
 import os
@@ -11,6 +15,7 @@ import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+import threading
 
 # Import the liquidity farming module
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -20,7 +25,285 @@ liquidity_farming = importlib.util.module_from_spec(spec)
 sys.modules["liquidity_farming"] = liquidity_farming
 spec.loader.exec_module(liquidity_farming)
 
-app = FastAPI(title="Liquidity Farming API", version="1.0.0")
+# In-memory cache for top events
+# Structure: {cache_key: {"data": response, "timestamp": float, "expires_at": float}}
+_events_cache: Dict[str, Dict] = {}
+_cache_lock = threading.Lock()
+CACHE_TTL = 600  # 10 minutes in seconds
+
+# Background task flag
+_cache_refresh_task: Optional[asyncio.Task] = None
+_cache_initialized = threading.Event()
+_cache_refreshing = threading.Event()
+
+def get_cache_key(limit: int, top_n: int) -> str:
+    """Generate cache key for top events"""
+    return f"top_events_{limit}_{top_n}"
+
+def get_cached_events(limit: int, top_n: int) -> Optional["DiscoverEventsResponse"]:
+    """Get cached events if available and fresh"""
+    cache_key = get_cache_key(limit, top_n)
+    with _cache_lock:
+        if cache_key in _events_cache:
+            cache_entry = _events_cache[cache_key]
+            current_time = time.time()
+            if current_time < cache_entry["expires_at"]:
+                # Return cached data (it's already a DiscoverEventsResponse object)
+                cached_data = cache_entry["data"]
+                print(f"[Cache] Returning cached data: {len(cached_data.top_events) if cached_data and hasattr(cached_data, 'top_events') else 0} events")
+                return cached_data
+            else:
+                # Cache expired, remove it
+                print(f"[Cache] Cache expired for key: {cache_key}")
+                del _events_cache[cache_key]
+        else:
+            print(f"[Cache] No cache found for key: {cache_key}")
+    return None
+
+def set_cached_events(limit: int, top_n: int, data: "DiscoverEventsResponse"):
+    """Store events in cache"""
+    cache_key = get_cache_key(limit, top_n)
+    with _cache_lock:
+        _events_cache[cache_key] = {
+            "data": data,  # Store the Pydantic model directly
+            "timestamp": time.time(),
+            "expires_at": time.time() + CACHE_TTL
+        }
+        print(f"[Cache] Stored {len(data.top_events)} events in cache with key: {cache_key}")
+        print(f"[Cache] Cache will expire at: {datetime.fromtimestamp(_events_cache[cache_key]['expires_at']).isoformat()}")
+        
+        # Verify cache was stored
+        if cache_key in _events_cache:
+            verify_data = _events_cache[cache_key]["data"]
+            print(f"[Cache] Verification: Cache contains {len(verify_data.top_events) if verify_data and hasattr(verify_data, 'top_events') else 0} events")
+        print(f"[Cache] Cache will expire at: {datetime.fromtimestamp(_events_cache[cache_key]['expires_at']).isoformat()}")
+
+async def refresh_cache_background(limit: int = 5000, top_n: int = 100):
+    """
+    Background function to refresh cache with optimized batch processing
+    Processes 5000 events in parallel batches for faster execution
+    """
+    while True:
+        try:
+            print(f"[Cache Refresh] Starting cache refresh at {datetime.now().isoformat()}")
+            start_time = time.time()
+            
+            # Fetch active events from Gamma API with pagination
+            # API might limit to 500 per request, so we'll fetch in chunks
+            url = "https://gamma-api.polymarket.com/events"
+            all_events = []
+            page_size = 500  # API limit per request
+            max_events = 15000
+            offset = 0
+            
+            print(f"[Cache Refresh] Fetching events (target: {max_events})...")
+            while len(all_events) < max_events:
+                params = {
+                    "active": "true",
+                    "closed": "false",
+                    "limit": page_size,
+                    "offset": offset
+                }
+                
+                try:
+                    response = requests.get(url, params=params, timeout=60)
+                    response.raise_for_status()
+                    data = response.json()
+                    
+                    if isinstance(data, list):
+                        page_events = data
+                    else:
+                        page_events = data.get("data", [])
+                    
+                    if not page_events or len(page_events) == 0:
+                        break  # No more events
+                    
+                    all_events.extend(page_events)
+                    offset += len(page_events)
+                    
+                    print(f"[Cache Refresh] Fetched {len(all_events)} events so far...")
+                    
+                    # If we got fewer than requested, we've reached the end
+                    if len(page_events) < page_size:
+                        break
+                        
+                except Exception as e:
+                    print(f"[Cache Refresh] Error fetching events at offset {offset}: {e}")
+                    break
+            
+            events = all_events[:max_events]  # Limit to max_events
+            total_events_checked = len(events)
+            print(f"[Cache Refresh] Total events fetched: {total_events_checked}")
+            
+            # Filter events with rewards
+            events_with_rewards = [e for e in events if check_event_has_rewards(e)]
+            events_with_rewards_count = len(events_with_rewards)
+            
+            print(f"[Cache Refresh] Found {events_with_rewards_count} events with rewards out of {total_events_checked} total events fetched")
+            
+            if events_with_rewards_count == 0:
+                print("[Cache Refresh] No events with rewards found")
+                await asyncio.sleep(CACHE_TTL)
+                continue
+            
+            # Process events in batches for better performance
+            batch_size = 100  # Process 100 events at a time (larger batches)
+            analyzed_events = []
+            max_concurrent = 50  # Significantly increased concurrency for faster processing
+            semaphore = asyncio.Semaphore(max_concurrent)
+            per_event_timeout = 15  # Reduced timeout for faster processing
+            
+            async def analyze_with_semaphore(event_data):
+                async with semaphore:
+                    try:
+                        result = await asyncio.wait_for(
+                            analyze_single_event_async(event_data),
+                            timeout=per_event_timeout
+                        )
+                        return result
+                    except (asyncio.TimeoutError, Exception):
+                        return None
+            
+            # Process in batches
+            total_batches = (events_with_rewards_count + batch_size - 1) // batch_size
+            print(f"[Cache Refresh] Will process {events_with_rewards_count} events in {total_batches} batches")
+            completed_count = 0
+            
+            for batch_num in range(total_batches):
+                batch_start = batch_num * batch_size
+                batch_end = min(batch_start + batch_size, events_with_rewards_count)
+                batch_events = events_with_rewards[batch_start:batch_end]
+                
+                print(f"[Cache Refresh] Processing batch {batch_num + 1}/{total_batches} ({len(batch_events)} events)")
+                
+                # Create tasks for this batch
+                tasks = [asyncio.create_task(analyze_with_semaphore(event)) for event in batch_events]
+                
+                # Wait for batch to complete
+                batch_results = await asyncio.gather(*tasks, return_exceptions=True)
+                
+                for result in batch_results:
+                    completed_count += 1
+                    # Use the SAME logic as the original working version
+                    # Only include events with lp_markets_count > 0 (this was working before)
+                    if result is not None and hasattr(result, 'lp_markets_count') and result.lp_markets_count > 0:
+                        analyzed_events.append(result)
+                
+                # Small delay between batches to avoid overwhelming the API
+                if batch_num < total_batches - 1:
+                    await asyncio.sleep(0.1)  # Reduced delay for faster processing
+            
+            print(f"[Cache Refresh] Analyzed {len(analyzed_events)} events with LP markets (out of {events_with_rewards_count} events with rewards)")
+            
+            # Use the SAME ranking logic as the original working version
+            # Rank by capital efficiency score (descending) - NO ADDITIONAL FILTERING
+            analyzed_events.sort(
+                key=lambda x: x.capital_efficiency_score,
+                reverse=True
+            )
+            
+            # Get top N events - EXACTLY like the original version
+            top_events = analyzed_events[:top_n]
+            
+            print(f"[Cache Refresh] Selected top {len(top_events)} events (requested {top_n})")
+            
+            processing_time = time.time() - start_time
+            
+            # DiscoverEventsResponse is defined later in this module, but accessible at runtime
+            # Access it from the module's namespace
+            import sys
+            current_module = sys.modules[__name__]
+            DiscoverEventsResponse = getattr(current_module, 'DiscoverEventsResponse')
+            
+            response = DiscoverEventsResponse(
+                success=True,
+                total_events_checked=total_events_checked,
+                events_with_rewards=events_with_rewards_count,
+                events_with_lp_markets=len(top_events),
+                top_events=top_events,
+                processing_time_seconds=round(processing_time, 2),
+                message=f"Cache refreshed - Processed {completed_count}/{events_with_rewards_count} events"
+            )
+            
+            # Update cache
+            print(f"[Cache Refresh] Storing {len(top_events)} events in cache...")
+            set_cached_events(limit, top_n, response)
+            _cache_initialized.set()
+            
+            # Verify cache was stored
+            cached_check = get_cached_events(limit, top_n)
+            if cached_check:
+                print(f"[Cache Refresh] Cache verified: {len(cached_check.top_events)} events in cache")
+            else:
+                print(f"[Cache Refresh] WARNING: Cache was not stored properly!")
+            
+            print(f"[Cache Refresh] Cache updated with {len(top_events)} valid events in {processing_time:.2f}s")
+            
+            # Wait for next refresh (10 minutes)
+            await asyncio.sleep(CACHE_TTL)
+            
+        except Exception as e:
+            print(f"[Cache Refresh] Error: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            # Wait 60 seconds before retrying on error
+            await asyncio.sleep(60)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Lifespan context manager for startup and shutdown
+    Starts background cache refresh task on startup and waits for initial cache
+    """
+    global _cache_refresh_task
+    
+    # Startup: Start background cache refresh task
+    print("[Startup] Starting background cache refresh task...")
+    print("[Startup] Populating initial cache - this may take a few minutes...")
+    # Use standard cache key: process 100 events, return top 100
+    # This cache will be used for all requests regardless of their limit/top_n params
+    _cache_refresh_task = asyncio.create_task(refresh_cache_background(100, 100))
+    
+    # Wait for initial cache to be populated before allowing server to start
+    print("[Startup] Waiting for initial cache population...")
+    max_wait_time = 600  # 10 minutes max wait
+    for i in range(max_wait_time):
+        if _cache_initialized.is_set():
+            print(f"[Startup] Initial cache populated successfully after {i} seconds")
+            break
+        await asyncio.sleep(1)
+        if i % 30 == 0 and i > 0:
+            print(f"[Startup] Still populating cache... ({i}/{max_wait_time} seconds)")
+    else:
+        print("[Startup] Warning: Initial cache population taking longer than expected, starting server anyway")
+    
+    yield
+    
+    # Shutdown: Cancel background task
+    print("[Shutdown] Stopping background cache refresh task...")
+    if _cache_refresh_task:
+        _cache_refresh_task.cancel()
+        try:
+            await _cache_refresh_task
+        except asyncio.CancelledError:
+            pass
+
+app = FastAPI(title="Liquidity Farming API", version="1.0.0", lifespan=lifespan)
+
+def calculate_apy(daily_roi_pct: float) -> float:
+    """
+    Calculate APY from daily ROI percentage
+    APY = (1 + daily_roi_pct / 100) ^ 365 - 1
+    Returns APY as percentage
+    """
+    if daily_roi_pct <= 0:
+        return 0.0
+    try:
+        daily_rate = daily_roi_pct / 100.0
+        apy = ((1 + daily_rate) ** 365 - 1) * 100
+        return max(0.0, apy)  # Ensure non-negative
+    except (OverflowError, ValueError):
+        return 0.0
 
 # Enable CORS for Streamlit
 app.add_middleware(
@@ -53,6 +336,7 @@ class MarketResult(BaseModel):
     expected_usd_per_day: float
     capital: float
     roi_daily_pct: float
+    apy_pct: float = 0.0
 
 class AnalyzeResponse(BaseModel):
     success: bool
@@ -68,6 +352,7 @@ class EventAnalysisResult(BaseModel):
     weighted_avg_roi: float
     lp_markets_count: int
     best_market_roi: float
+    apy_pct: float = 0.0
     markets: List[MarketResult]
 
 class DiscoverEventsRequest(BaseModel):
@@ -175,11 +460,13 @@ def analyze_event_aggregated(slug: str, event_title: str = None):
             except:
                 event_title = slug
         
-        # Convert market results to MarketResult models
+        # Convert market results to MarketResult models with APY
         market_result_models = []
         for r in market_results:
             try:
                 orders = [Order(**o) for o in r["orders"]]
+                # Calculate APY for each market
+                apy_pct = calculate_apy(r["roi_daily_pct"])
                 market_result_models.append(MarketResult(
                     question=r["question"],
                     midpoint=r["midpoint"],
@@ -192,10 +479,24 @@ def analyze_event_aggregated(slug: str, event_title: str = None):
                     delta_Q=r["delta_Q"],
                     expected_usd_per_day=r["expected_usd_per_day"],
                     capital=r["capital"],
-                    roi_daily_pct=r["roi_daily_pct"]
+                    roi_daily_pct=r["roi_daily_pct"],
+                    apy_pct=apy_pct
                 ))
             except Exception as e:
                 continue
+        
+        # Calculate event-level APY from weighted average ROI
+        # Use best_market_roi as fallback if weighted_avg_roi is too low
+        if weighted_avg_roi > 0:
+            event_apy_pct = calculate_apy(weighted_avg_roi)
+        elif best_market_roi > 0:
+            event_apy_pct = calculate_apy(best_market_roi)
+        else:
+            event_apy_pct = 0.0
+        
+        # Return the event if it has markets - NO ADDITIONAL FILTERING
+        # The original version didn't filter by rewards/capital here
+        # It only checked if market_results existed (which we already did above)
         
         return EventAnalysisResult(
             event_slug=slug,
@@ -206,6 +507,7 @@ def analyze_event_aggregated(slug: str, event_title: str = None):
             weighted_avg_roi=weighted_avg_roi,
             lp_markets_count=len(market_result_models),
             best_market_roi=best_market_roi,
+            apy_pct=event_apy_pct,
             markets=market_result_models
         )
     except Exception as e:
@@ -214,7 +516,12 @@ def analyze_event_aggregated(slug: str, event_title: str = None):
 
 @app.get("/")
 def root():
-    return {"message": "Liquidity Farming API", "version": "1.0.0"}
+    return {
+        "message": "Liquidity Farming API", 
+        "version": "1.0.0",
+        "websocket_endpoint": "/ws/realtime/{slug}",
+        "example": "ws://localhost:8000/ws/realtime/event-slug-here"
+    }
 
 def check_event_has_rewards(event: dict) -> bool:
     """Check if an event has any markets with rewards"""
@@ -312,11 +619,13 @@ def analyze_event_endpoint(request: AnalyzeRequest):
                 message=error_msg
             )
         
-        # Convert results to response model
+        # Convert results to response model with APY
         market_results = []
         for r in results:
             try:
                 orders = [Order(**o) for o in r["orders"]]
+                # Calculate APY for each market
+                apy_pct = calculate_apy(r["roi_daily_pct"])
                 market_results.append(MarketResult(
                     question=r["question"],
                     midpoint=r["midpoint"],
@@ -329,7 +638,8 @@ def analyze_event_endpoint(request: AnalyzeRequest):
                     delta_Q=r["delta_Q"],
                     expected_usd_per_day=r["expected_usd_per_day"],
                     capital=r["capital"],
-                    roi_daily_pct=r["roi_daily_pct"]
+                    roi_daily_pct=r["roi_daily_pct"],
+                    apy_pct=apy_pct
                 ))
             except Exception as e:
                 # Skip malformed results
@@ -366,96 +676,75 @@ def analyze_single_event(event_data: dict):
         # Return None on error, will be filtered out
         return None
 
+async def analyze_single_event_async(event_data: dict):
+    """Async wrapper for analyzing a single event"""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, analyze_single_event, event_data)
+
 @app.post("/discover-top-events", response_model=DiscoverEventsResponse)
-def discover_top_events_endpoint(request: DiscoverEventsRequest):
+async def discover_top_events_endpoint(request: DiscoverEventsRequest):
     """
     Discover and rank top events by capital efficiency score
+    Always returns cached data (refreshed every 10 minutes by background task)
     """
-    start_time = time.time()
+    # Always use the standard cache key (100, 100) regardless of request params
+    # The background task populates this cache
+    STANDARD_CACHE_LIMIT = 100
+    STANDARD_CACHE_TOP_N = 100
     
-    try:
-        # Fetch active events from Gamma API
-        url = "https://gamma-api.polymarket.com/events"
-        params = {
-            "active": "true",
-            "closed": "false",
-            "limit": request.limit
-        }
+    print(f"[API] Request for limit={request.limit}, top_n={request.top_n}")
+    print(f"[API] Using cache key: top_events_{STANDARD_CACHE_LIMIT}_{STANDARD_CACHE_TOP_N}")
+    cached_response = get_cached_events(STANDARD_CACHE_LIMIT, STANDARD_CACHE_TOP_N)
+    
+    if cached_response is not None:
+        print(f"[API] Found cache with {len(cached_response.top_events)} events")
+        # Limit to requested top_n
+        top_events = cached_response.top_events[:request.top_n]
         
-        response = requests.get(url, params=params, timeout=60)
-        response.raise_for_status()
-        events = response.json()
+        # Create response with requested top_n
+        response = DiscoverEventsResponse(
+            success=cached_response.success,
+            total_events_checked=cached_response.total_events_checked,
+            events_with_rewards=cached_response.events_with_rewards,
+            events_with_lp_markets=len(top_events),
+            top_events=top_events,
+            processing_time_seconds=cached_response.processing_time_seconds,
+            message=f"Data from cache (refreshes every 10 min) - Showing top {len(top_events)} of {len(cached_response.top_events)} cached events"
+        )
+        return response
+    
+    # If cache is not ready yet, wait a bit (only on first request)
+    if not _cache_initialized.is_set():
+        print("[API] Cache not ready, waiting...")
+        # Wait up to 30 seconds for cache to be ready
+        for _ in range(30):
+            await asyncio.sleep(1)
+            cached_response = get_cached_events(STANDARD_CACHE_LIMIT, STANDARD_CACHE_TOP_N)
+            if cached_response is not None:
+                cached_response.message = "Data from cache (initial load)"
+                return cached_response
         
-        if not isinstance(events, list):
-            events = events.get("data", [])
-        
-        total_events_checked = len(events)
-        
-        # Filter events with rewards
-        events_with_rewards = []
-        for event in events:
-            if check_event_has_rewards(event):
-                events_with_rewards.append(event)
-        
-        events_with_rewards_count = len(events_with_rewards)
-        
-        if events_with_rewards_count == 0:
+        # If still not ready, return empty response
             return DiscoverEventsResponse(
-                success=True,
-                total_events_checked=total_events_checked,
+            success=False,
+            total_events_checked=0,
                 events_with_rewards=0,
                 events_with_lp_markets=0,
                 top_events=[],
-                processing_time_seconds=time.time() - start_time,
-                message="No events with rewards found"
-            )
-        
-        # Analyze events in parallel (with limited concurrency to avoid rate limiting)
-        analyzed_events = []
-        max_workers = 5  # Limit concurrent requests
-        
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit all tasks
-            future_to_event = {
-                executor.submit(analyze_single_event, event): event 
-                for event in events_with_rewards
-            }
-            
-            # Collect results as they complete
-            for future in as_completed(future_to_event):
-                try:
-                    result = future.result(timeout=30)  # 30 second timeout per event
-                    if result is not None and result.lp_markets_count > 0:
-                        analyzed_events.append(result)
-                except Exception as e:
-                    # Skip events that fail or timeout
-                    continue
-        
-        # Rank by capital efficiency score (descending)
-        analyzed_events.sort(
-            key=lambda x: x.capital_efficiency_score,
-            reverse=True
+            processing_time_seconds=0,
+            message="Cache is still being populated. Please try again in a moment."
         )
-        
-        # Get top N events
-        top_events = analyzed_events[:request.top_n]
-        
-        processing_time = time.time() - start_time
-        
+    
+    # Fallback: should not happen if background task is running
         return DiscoverEventsResponse(
-            success=True,
-            total_events_checked=total_events_checked,
-            events_with_rewards=events_with_rewards_count,
-            events_with_lp_markets=len(analyzed_events),
-            top_events=top_events,
-            processing_time_seconds=round(processing_time, 2),
-            message=None
-        )
-        
-    except Exception as e:
-        import traceback
-        error_detail = f"Error discovering events: {str(e)}\n{traceback.format_exc()}"
-        raise HTTPException(status_code=500, detail=error_detail)
+        success=False,
+        total_events_checked=0,
+        events_with_rewards=0,
+        events_with_lp_markets=0,
+        top_events=[],
+        processing_time_seconds=0,
+        message="Cache not available. Background refresh task may not be running."
+    )
 
 def analyze_market_realtime_sync(market: dict, previous_data: Optional[Dict] = None):
     """
@@ -539,7 +828,11 @@ async def analyze_event_realtime(slug: str, previous_markets: Dict = None):
     """
     Analyze an event with real-time data
     Returns list of market results
+    Raises exceptions for proper error handling
     """
+    if previous_markets is None:
+        previous_markets = {}
+    
     try:
         # Run blocking operations in thread pool
         loop = asyncio.get_event_loop()
@@ -547,35 +840,49 @@ async def analyze_event_realtime(slug: str, previous_markets: Dict = None):
             None, liquidity_farming.fetch_market_from_slug, slug
         )
         
-        if not event or "markets" not in event:
+        if not event:
+            raise ValueError(f"Event not found for slug: {slug}")
+        
+        if "markets" not in event:
             return []
         
         results = []
         for market in event["markets"]:
-            if "clobTokenIds" not in market:
+            try:
+                if "clobTokenIds" not in market:
+                    continue
+                clob_rewards = market.get("clobRewards")
+                if not clob_rewards or (isinstance(clob_rewards, list) and len(clob_rewards) == 0):
+                    continue
+                if "rewardsMinSize" not in market or "rewardsMaxSpread" not in market:
+                    continue
+                
+                # Get previous data for this market
+                previous = previous_markets.get(market.get("question")) if previous_markets else None
+                
+                # Run analysis in thread pool with timeout
+                market_result = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, analyze_market_realtime_sync, market, previous
+                    ),
+                    timeout=5  # 5 second timeout per market
+                )
+                
+                if market_result:
+                    results.append(market_result)
+            except asyncio.TimeoutError:
+                # Skip this market if it times out
                 continue
-            clob_rewards = market.get("clobRewards")
-            if not clob_rewards or (isinstance(clob_rewards, list) and len(clob_rewards) == 0):
+            except Exception as e:
+                # Skip individual market errors but continue processing
                 continue
-            if "rewardsMinSize" not in market or "rewardsMaxSpread" not in market:
-                continue
-            
-            # Get previous data for this market
-            previous = previous_markets.get(market.get("question")) if previous_markets else None
-            
-            # Run analysis in thread pool
-            market_result = await loop.run_in_executor(
-                None, analyze_market_realtime_sync, market, previous
-            )
-            
-            if market_result:
-                results.append(market_result)
         
         # Sort by ROI
         results.sort(key=lambda x: x["roi_daily_pct"], reverse=True)
         return results
     except Exception as e:
-        return []
+        # Re-raise to be handled by caller
+        raise
 
 @app.websocket("/ws/realtime/{slug}")
 async def websocket_realtime(websocket: WebSocket, slug: str):
@@ -583,100 +890,201 @@ async def websocket_realtime(websocket: WebSocket, slug: str):
     WebSocket endpoint for real-time event analysis
     Streams updates as order books and market data change
     """
-    await websocket.accept()
+    try:
+        await websocket.accept()
+    except Exception as e:
+        # Connection already closed or failed
+        return
+    
+    # Store previous data for analysis
+    previous_markets = {}
+    update_interval = 2  # Update every 2 seconds
+    error_count = 0
+    max_consecutive_errors = 5
     
     try:
-        # Store previous data for analysis
-        previous_markets = {}
-        update_interval = 2  # Update every 2 seconds
+        # Validate slug
+        if not slug or len(slug.strip()) == 0:
+            await websocket.send_json({
+                "type": "error",
+                "message": "Invalid slug: slug cannot be empty",
+                "timestamp": datetime.now().isoformat()
+            })
+            await websocket.close()
+            return
         
         # Send initial connection message
-        await websocket.send_json({
-            "type": "connected",
-            "slug": slug,
-            "message": f"Connected to real-time stream for event: {slug}",
-            "update_interval": update_interval
-        })
+        try:
+            await websocket.send_json({
+                "type": "connected",
+                "slug": slug,
+                "message": f"Connected to real-time stream for event: {slug}",
+                "update_interval": update_interval
+            })
+        except Exception as e:
+            # Connection closed immediately
+            return
         
-        while True:
+        # Start ping task to keep connection alive
+        async def ping_task():
             try:
-                # Analyze event with real-time data (pass previous markets for analysis)
-                markets = await analyze_event_realtime(slug, previous_markets)
-                
-                # Prepare response
-                response = {
-                    "type": "update",
-                    "slug": slug,
-                    "timestamp": datetime.now().isoformat(),
-                    "markets_count": len(markets),
-                    "markets": []
-                }
-                
-                # Add market data with analysis
-                for market in markets:
-                    market_key = market["question"]
-                    previous = previous_markets.get(market_key)
+                while True:
+                    await asyncio.sleep(30)  # Send ping every 30 seconds
+                    try:
+                        await websocket.send_json({
+                            "type": "ping",
+                            "timestamp": datetime.now().isoformat()
+                        })
+                    except:
+                        break
+            except:
+                pass
+        
+        ping_task_handle = asyncio.create_task(ping_task())
+        
+        try:
+            while True:
+                try:
+                    # Analyze event with real-time data (pass previous markets for analysis)
+                    markets = await asyncio.wait_for(
+                        analyze_event_realtime(slug, previous_markets),
+                        timeout=10  # 10 second timeout per analysis
+                    )
                     
-                    # Calculate changes for analysis
-                    analysis = []
-                    if previous:
-                        # Midpoint change
-                        midpoint_change = market["midpoint"] - previous.get("midpoint", market["midpoint"])
-                        if abs(midpoint_change) > 0.0001:
-                            direction = "↑" if midpoint_change > 0 else "↓"
-                            analysis.append(f"Midpoint {direction} {abs(midpoint_change):.4f} ({direction} {abs(midpoint_change/market['midpoint']*100):.2f}%)")
-                        
-                        # ROI change
-                        roi_change = market["roi_daily_pct"] - previous.get("roi_daily_pct", market["roi_daily_pct"])
-                        if abs(roi_change) > 0.01:
-                            direction = "↑" if roi_change > 0 else "↓"
-                            analysis.append(f"ROI {direction} {abs(roi_change):.2f}%")
-                        
-                        # Expected USD change
-                        usd_change = market["expected_usd_per_day"] - previous.get("expected_usd_per_day", market["expected_usd_per_day"])
-                        if abs(usd_change) > 0.01:
-                            direction = "↑" if usd_change > 0 else "↓"
-                            analysis.append(f"Expected $/day {direction} ${abs(usd_change):.2f}")
-                    else:
-                        analysis.append("First update - baseline established")
+                    # Reset error count on success
+                    error_count = 0
                     
-                    market_data = {
-                        "question": market["question"],
-                        "midpoint": round(market["midpoint"], 4),
-                        "regime": market["regime"],
-                        "expected_usd_per_day": round(market["expected_usd_per_day"], 2),
-                        "capital": round(market["capital"], 2),
-                        "roi_daily_pct": round(market["roi_daily_pct"], 2),
-                        "orders": market["orders"],
-                        "analysis": analysis if analysis else ["No significant changes"]
+                    # Prepare response
+                    response = {
+                        "type": "update",
+                        "slug": slug,
+                        "timestamp": datetime.now().isoformat(),
+                        "markets_count": len(markets),
+                        "markets": []
                     }
                     
-                    # Always include all markets (show data every time)
-                    response["markets"].append(market_data)
+                    # Add market data with analysis
+                    for market in markets:
+                        try:
+                            market_key = market["question"]
+                            previous = previous_markets.get(market_key)
+                            
+                            # Calculate changes for analysis
+                            analysis = []
+                            if previous:
+                                # Midpoint change
+                                midpoint_change = market["midpoint"] - previous.get("midpoint", market["midpoint"])
+                                if abs(midpoint_change) > 0.0001:
+                                    direction = "↑" if midpoint_change > 0 else "↓"
+                                    analysis.append(f"Midpoint {direction} {abs(midpoint_change):.4f} ({direction} {abs(midpoint_change/market['midpoint']*100):.2f}%)")
+                                
+                                # ROI change
+                                roi_change = market["roi_daily_pct"] - previous.get("roi_daily_pct", market["roi_daily_pct"])
+                                if abs(roi_change) > 0.01:
+                                    direction = "↑" if roi_change > 0 else "↓"
+                                    analysis.append(f"ROI {direction} {abs(roi_change):.2f}%")
+                                
+                                # Expected USD change
+                                usd_change = market["expected_usd_per_day"] - previous.get("expected_usd_per_day", market["expected_usd_per_day"])
+                                if abs(usd_change) > 0.01:
+                                    direction = "↑" if usd_change > 0 else "↓"
+                                    analysis.append(f"Expected $/day {direction} ${abs(usd_change):.2f}")
+                            else:
+                                analysis.append("First update - baseline established")
+                            
+                            market_data = {
+                                "question": market["question"],
+                                "midpoint": round(market["midpoint"], 4),
+                                "regime": market["regime"],
+                                "expected_usd_per_day": round(market["expected_usd_per_day"], 2),
+                                "capital": round(market["capital"], 2),
+                                "roi_daily_pct": round(market["roi_daily_pct"], 2),
+                                "orders": market["orders"],
+                                "analysis": analysis if analysis else ["No significant changes"]
+                            }
+                            
+                            # Always include all markets (show data every time)
+                            response["markets"].append(market_data)
+                            
+                            # Update previous data for next iteration
+                            previous_markets[market_key] = {
+                                "midpoint": market["midpoint"],
+                                "roi_daily_pct": market["roi_daily_pct"],
+                                "expected_usd_per_day": market["expected_usd_per_day"]
+                            }
+                        except Exception as e:
+                            # Skip individual market errors
+                            continue
                     
-                    # Update previous data for next iteration
-                    previous_markets[market_key] = {
-                        "midpoint": market["midpoint"],
-                        "roi_daily_pct": market["roi_daily_pct"],
-                        "expected_usd_per_day": market["expected_usd_per_day"]
-                    }
-                
-                # Send update (always send, regardless of changes)
-                await websocket.send_json(response)
-                
-                # Wait before next update
-                await asyncio.sleep(update_interval)
-                
-            except WebSocketDisconnect:
-                break
-            except Exception as e:
-                # Send error but continue
-                await websocket.send_json({
-                    "type": "error",
+                    # Send update (always send, regardless of changes)
+                    try:
+                        await websocket.send_json(response)
+                    except Exception as e:
+                        # Connection closed
+                        break
+                    
+                    # Wait before next update
+                    await asyncio.sleep(update_interval)
+                    
+                except asyncio.TimeoutError:
+                    error_count += 1
+                    try:
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": "Analysis timeout - event may be too large or API is slow",
+                            "timestamp": datetime.now().isoformat()
+                        })
+                    except:
+                        break
+                    
+                    if error_count >= max_consecutive_errors:
+                        try:
+                            await websocket.send_json({
+                                "type": "error",
+                                "message": "Too many consecutive errors. Closing connection.",
+                                "timestamp": datetime.now().isoformat()
+                            })
+                        except:
+                            pass
+                        break
+                    
+                    await asyncio.sleep(update_interval)
+                    
+                except WebSocketDisconnect:
+                    break
+                except Exception as e:
+                    error_count += 1
+                    # Send error but continue
+                    try:
+                        await websocket.send_json({
+                            "type": "error",
                     "message": f"Error analyzing event: {str(e)}",
                     "timestamp": datetime.now().isoformat()
                 })
+                    except:
+                        # Connection closed
+                        break
+                    
+                    if error_count >= max_consecutive_errors:
+                        try:
+                            await websocket.send_json({
+                                "type": "error",
+                                "message": "Too many consecutive errors. Closing connection.",
+                                "timestamp": datetime.now().isoformat()
+                            })
+                        except:
+                            pass
+                        break
+                    
                 await asyncio.sleep(update_interval)
+        
+        finally:
+            # Cancel ping task
+            ping_task_handle.cancel()
+            try:
+                await ping_task_handle
+            except asyncio.CancelledError:
+                pass
                 
     except WebSocketDisconnect:
         pass
@@ -689,6 +1097,27 @@ async def websocket_realtime(websocket: WebSocket, slug: str):
             })
         except:
             pass
+    finally:
+        try:
+            await websocket.close()
+        except:
+            pass
+
+@app.get("/ws/info")
+def websocket_info():
+    """
+    Get information about WebSocket endpoint
+    """
+    return {
+        "websocket_endpoint": "/ws/realtime/{slug}",
+        "description": "WebSocket endpoint for real-time event analysis",
+        "usage": {
+            "javascript": "const ws = new WebSocket('ws://localhost:8000/ws/realtime/event-slug');",
+            "python": "import websockets\nasync with websockets.connect('ws://localhost:8000/ws/realtime/event-slug') as ws: ..."
+        },
+        "message_types": ["connected", "update", "error", "ping"],
+        "update_interval_seconds": 2
+    }
 
 @app.get("/realtime/{slug}")
 async def get_realtime_snapshot(slug: str):
