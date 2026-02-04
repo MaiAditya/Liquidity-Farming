@@ -10,14 +10,16 @@ Original file is located at
 import requests
 from dataclasses import dataclass
 
+# Reuse connections for speed when many requests are made (e.g. discover)
+_session = requests.Session()
+
 def fetch_market_from_slug(slug: str):
     """
     Fetch market/event metadata using Gamma API.
     """
     url = f"https://gamma-api.polymarket.com/events/slug/{slug}"
-    r = requests.get(url)
+    r = _session.get(url, timeout=30)
     r.raise_for_status()
-    # print(r.json())
     return r.json()
 
 import json
@@ -42,7 +44,7 @@ def extract_clob_token_ids(event_json):
 def fetch_order_book(token_id: str):
     url = "https://clob.polymarket.com/book"
     params = {"token_id": token_id}
-    r = requests.get(url, params=params)
+    r = _session.get(url, params=params, timeout=15)
     r.raise_for_status()
     return r.json()
 

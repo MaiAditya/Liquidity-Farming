@@ -9,7 +9,7 @@ import requests
 import time
 import asyncio
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from datetime import datetime
 
 # Import the liquidity farming module
@@ -71,8 +71,10 @@ class EventAnalysisResult(BaseModel):
     markets: List[MarketResult]
 
 class DiscoverEventsRequest(BaseModel):
-    limit: Optional[int] = 500
-    top_n: Optional[int] = 100
+    limit: Optional[int] = 100
+    top_n: Optional[int] = 25
+    max_events_to_analyze: Optional[int] = 50  # Cap parallel analysis to avoid timeout
+    request_timeout_seconds: Optional[float] = 90  # Return partial results after this
 
 class DiscoverEventsResponse(BaseModel):
     success: bool
@@ -133,47 +135,86 @@ def analyze_event_api(slug: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error analyzing event: {str(e)}")
 
-def analyze_event_aggregated(slug: str, event_title: str = None):
+
+def analyze_event_api_from_event(event: dict, market_workers: int = 8):
     """
-    Analyze an event and aggregate metrics at event level
-    Returns event-level aggregated metrics with all LP-worthy markets
-    
-    Note: Only individual markets with ROI > 100% are filtered out.
-    The event is only excluded if ALL markets are filtered out.
+    Analyze an event using already-fetched event dict (no extra API call).
+    Runs market analyses in parallel for speed.
     """
     try:
-        # Analyze all markets in the event
-        # Markets with ROI > 100% are filtered individually, but event continues if other markets exist
-        market_results, errors = analyze_event_api(slug)
-        
-        # Only return None if NO markets remain (all were filtered)
-        # If some markets remain, aggregate them and include the event
+        if not event or "markets" not in event:
+            raise ValueError("Invalid event data: no markets found")
+        results = []
+        errors = []
+        markets_to_analyze = []
+        for market in event["markets"]:
+            if "clobTokenIds" not in market:
+                continue
+            clob_rewards = market.get("clobRewards")
+            if not clob_rewards or (isinstance(clob_rewards, list) and len(clob_rewards) == 0):
+                continue
+            if "rewardsMinSize" not in market or "rewardsMaxSpread" not in market:
+                continue
+            markets_to_analyze.append(market)
+
+        if not markets_to_analyze:
+            return [], []
+
+        def analyze_one(mkt):
+            try:
+                res = liquidity_farming.analyze_binary_market(mkt)
+                if res is not None and res.get("roi_daily_pct", 0) <= 100:
+                    return (res, None)
+            except Exception as e:
+                return (None, f"{mkt.get('question', '?')}: {str(e)}")
+            return (None, None)
+
+        workers = min(market_workers, len(markets_to_analyze))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for res, err in executor.map(analyze_one, markets_to_analyze):
+                if res is not None:
+                    results.append(res)
+                if err:
+                    errors.append(err)
+
+        if results:
+            results.sort(key=lambda x: x["roi_daily_pct"], reverse=True)
+        return results, errors
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error analyzing event: {str(e)}")
+
+
+def analyze_event_aggregated(slug: str, event_title: str = None, event_data: dict = None):
+    """
+    Analyze an event and aggregate metrics at event level
+    Returns event-level aggregated metrics with all LP-worthy markets.
+    If event_data is provided (from discover), uses it and avoids re-fetching.
+    """
+    try:
+        if event_data is not None:
+            market_results, errors = analyze_event_api_from_event(event_data)
+            if event_title is None:
+                event_title = event_data.get("title", slug)
+        else:
+            market_results, errors = analyze_event_api(slug)
+            if event_title is None:
+                try:
+                    event = liquidity_farming.fetch_market_from_slug(slug)
+                    event_title = event.get("title", slug)
+                except Exception:
+                    event_title = slug
+
         if not market_results:
             return None
-        
-        # Aggregate metrics
+
         total_daily_reward = sum(m["expected_usd_per_day"] for m in market_results)
         total_capital = sum(m["capital"] for m in market_results)
-        
-        # Calculate capital efficiency score (primary ranking metric)
         capital_efficiency_score = total_daily_reward / total_capital if total_capital > 0 else 0
-        
-        # Calculate weighted average ROI
         weighted_avg_roi = 0
         if total_capital > 0:
             weighted_sum = sum(m["roi_daily_pct"] * m["capital"] for m in market_results)
             weighted_avg_roi = weighted_sum / total_capital
-        
-        # Find best market ROI
         best_market_roi = max(m["roi_daily_pct"] for m in market_results) if market_results else 0
-        
-        # Get event title if not provided
-        if event_title is None:
-            try:
-                event = liquidity_farming.fetch_market_from_slug(slug)
-                event_title = event.get("title", slug)
-            except:
-                event_title = slug
         
         # Convert market results to MarketResult models
         market_result_models = []
@@ -352,18 +393,15 @@ def analyze_event_endpoint(request: AnalyzeRequest):
         raise HTTPException(status_code=500, detail=error_detail)
 
 def analyze_single_event(event_data: dict):
-    """Helper function to analyze a single event (for parallel processing)"""
+    """Helper function to analyze a single event (for parallel processing).
+    Passes event_data so we skip re-fetching and use parallel market analysis."""
     slug = event_data.get("slug")
     title = event_data.get("title", slug)
-    
     if not slug:
         return None
-    
     try:
-        result = analyze_event_aggregated(slug, title)
-        return result
-    except Exception as e:
-        # Return None on error, will be filtered out
+        return analyze_event_aggregated(slug, title, event_data=event_data)
+    except Exception:
         return None
 
 @app.post("/discover-top-events", response_model=DiscoverEventsResponse)
@@ -410,26 +448,40 @@ def discover_top_events_endpoint(request: DiscoverEventsRequest):
                 message="No events with rewards found"
             )
         
-        # Analyze events in parallel (with limited concurrency to avoid rate limiting)
+        to_analyze = events_with_rewards[: request.max_events_to_analyze]
+        deadline = time.time() + request.request_timeout_seconds
         analyzed_events = []
-        max_workers = 5  # Limit concurrent requests
+        max_workers = 20  # Parallel events; each event also parallelizes its markets
+        per_event_timeout = 30
         
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit all tasks
             future_to_event = {
-                executor.submit(analyze_single_event, event): event 
-                for event in events_with_rewards
+                executor.submit(analyze_single_event, event): event
+                for event in to_analyze
             }
+            pending = set(future_to_event.keys())
             
-            # Collect results as they complete
-            for future in as_completed(future_to_event):
-                try:
-                    result = future.result(timeout=30)  # 30 second timeout per event
-                    if result is not None and result.lp_markets_count > 0:
-                        analyzed_events.append(result)
-                except Exception as e:
-                    # Skip events that fail or timeout
-                    continue
+            while pending and time.time() < deadline:
+                remaining = min(5.0, deadline - time.time())
+                if remaining <= 0:
+                    break
+                done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                for future in done:
+                    try:
+                        result = future.result(timeout=per_event_timeout)
+                        if result is not None and result.lp_markets_count > 0:
+                            analyzed_events.append(result)
+                    except Exception:
+                        continue
+                # Reassign pending for next iteration (wait returns new sets)
+            
+            # Cancel any still pending so executor can shut down
+            for f in pending:
+                f.cancel()
+            try:
+                wait(pending, timeout=1)
+            except Exception:
+                pass
         
         # Rank by capital efficiency score (descending)
         analyzed_events.sort(
@@ -437,10 +489,12 @@ def discover_top_events_endpoint(request: DiscoverEventsRequest):
             reverse=True
         )
         
-        # Get top N events
-        top_events = analyzed_events[:request.top_n]
-        
+        top_events = analyzed_events[: request.top_n]
         processing_time = time.time() - start_time
+        
+        message = None
+        if time.time() >= deadline and pending:
+            message = f"Request timeout ({request.request_timeout_seconds}s); returning top events from {len(analyzed_events)} analyzed."
         
         return DiscoverEventsResponse(
             success=True,
@@ -449,7 +503,7 @@ def discover_top_events_endpoint(request: DiscoverEventsRequest):
             events_with_lp_markets=len(analyzed_events),
             top_events=top_events,
             processing_time_seconds=round(processing_time, 2),
-            message=None
+            message=message
         )
         
     except Exception as e:
