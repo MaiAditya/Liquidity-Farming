@@ -127,6 +127,7 @@ class EventAnalysisResult(BaseModel):
     volume_24h: Optional[float] = None
     liquidity_gamma: Optional[float] = None
     vol_liq_ratio: Optional[float] = None
+    image: Optional[str] = None  # Event image URL from Gamma API
 
 class DiscoverEventsRequest(BaseModel):
     limit: Optional[int] = 500
@@ -242,10 +243,17 @@ def analyze_event_aggregated(slug: str, event_title: str = None):
         volume_24h = None
         liquidity_gamma = None
         vol_liq_ratio = None
+        event_image = None
         try:
             event = liquidity_farming.fetch_market_from_slug(slug)
             volume_24h = event.get("volume24hr") or event.get("volume24h") or event.get("volume")
             liquidity_gamma = event.get("liquidity")
+            event_image = event.get("image") or event.get("icon")
+            # Fallback to first market's image
+            if not event_image and event.get("markets"):
+                first_mkt = event["markets"][0] if event["markets"] else None
+                if first_mkt:
+                    event_image = first_mkt.get("image") or first_mkt.get("icon")
             if volume_24h is not None and isinstance(volume_24h, str):
                 try: volume_24h = float(volume_24h)
                 except (TypeError, ValueError): volume_24h = None
@@ -270,6 +278,7 @@ def analyze_event_aggregated(slug: str, event_title: str = None):
             volume_24h=volume_24h,
             liquidity_gamma=liquidity_gamma,
             vol_liq_ratio=vol_liq_ratio,
+            image=event_image,
         )
     except Exception as e:
         return None

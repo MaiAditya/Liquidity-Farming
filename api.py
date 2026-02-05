@@ -131,6 +131,7 @@ class EventAnalysisResult(BaseModel):
     volume_24h: Optional[float] = None  # from Gamma API event
     liquidity_gamma: Optional[float] = None  # from Gamma API event
     vol_liq_ratio: Optional[float] = None  # volume_24h / liquidity_gamma when both present
+    image: Optional[str] = None  # Event image URL from Gamma API
 
 class DiscoverEventsRequest(BaseModel):
     limit: Optional[int] = 100
@@ -535,6 +536,16 @@ def analyze_event_aggregated(slug: str, event_title: str = None, event_data: dic
         if volume_24h is not None and liquidity_gamma is not None and liquidity_gamma > 0:
             vol_liq_ratio = round(volume_24h / liquidity_gamma, 2)
         
+        # Get event image from Gamma API (event-level or first market)
+        event_image = None
+        if event_for_meta is not None:
+            event_image = event_for_meta.get("image") or event_for_meta.get("icon")
+            # Fallback to first market's image if event image not available
+            if not event_image and event_for_meta.get("markets"):
+                first_mkt = event_for_meta["markets"][0] if event_for_meta["markets"] else None
+                if first_mkt:
+                    event_image = first_mkt.get("image") or first_mkt.get("icon")
+        
         return EventAnalysisResult(
             event_slug=slug,
             event_title=event_title,
@@ -548,6 +559,7 @@ def analyze_event_aggregated(slug: str, event_title: str = None, event_data: dic
             volume_24h=volume_24h,
             liquidity_gamma=liquidity_gamma,
             vol_liq_ratio=vol_liq_ratio,
+            image=event_image,
         )
     except Exception as e:
         # Return None if event analysis fails
