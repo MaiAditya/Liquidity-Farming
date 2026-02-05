@@ -1,7 +1,7 @@
 import streamlit as st
 import requests
 import pandas as pd
-from typing import List, Dict
+from typing import List, Dict, Optional
 import re
 from urllib.parse import urlparse
 from datetime import datetime
@@ -200,7 +200,7 @@ def display_market_card(market: Dict, index: int):
         
         with col3:
             roi_html = format_roi(market['roi_daily_pct'])
-            st.markdown(f"**Daily ROI:**<br>{roi_html}", unsafe_allow_html=True)
+            st.markdown(f"**Daily Yield (%):**<br>{roi_html}", unsafe_allow_html=True)
         
         with col4:
             st.metric("Midpoint", f"{market['midpoint']:.4f}")
@@ -221,12 +221,31 @@ def display_market_card(market: Dict, index: int):
         with col4:
             st.metric("Q_two", f"{market['Q_two']:.2f}")
         
-        # Additional metrics
-        col1, col2 = st.columns(2)
+        # Additional metrics (definitions: Liquidity $, Max Spread ±¢, Min Size shares, Depth $, Current Spread ±¢)
+        col1, col2, col3, col4, col5 = st.columns(5)
         with col1:
-            st.metric("Total Q", f"{market['total_Q']:.2f}")
+            st.metric("Total Q (score)", f"{market['total_Q']:.2f}")
         with col2:
             st.metric("ΔQ (Change)", f"{market['delta_Q']:.2f}")
+        with col3:
+            liq = market.get("liquidity_usd")
+            st.metric("Liquidity (Q-score $)", f"${liq:.2f}" if liq is not None else "—")
+        with col4:
+            ms = market.get("max_spread_cents")
+            st.metric("Max Spread", f"±{ms:.1f}¢" if ms is not None else "—")
+        with col5:
+            min_s = market.get("min_order_size_shares")
+            st.metric("Min Order Size", f"{min_s} shares" if min_s is not None else "—")
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            pool = market.get("daily_reward_pool_usd")
+            st.metric("Daily Reward Pool", f"${pool:.2f}" if pool is not None else "—")
+        with col2:
+            depth_usd = market.get("order_book_depth_usd") or market.get("order_book_depth_2pct_usd")
+            st.metric("Order book depth (mid ± half spread)", f"${depth_usd:.2f}" if depth_usd is not None else "—")
+        with col3:
+            cs = market.get("current_spread_cents")
+            st.metric("Current Spread", f"±{cs:.2f}¢" if cs is not None else "—")
         
         # Recommended Orders - Always visible
         st.markdown("#### 📋 Recommended Orders")
@@ -246,27 +265,31 @@ def display_market_card(market: Dict, index: int):
         
         st.markdown("---")
 
-def call_discover_api(limit: int = 500, top_n: int = 100) -> Dict:
-    """Call the discover top events API endpoint"""
+def call_discover_api() -> tuple[Optional[Dict], Optional[str]]:
+    """Fetch discover top events from cache (GET). Returns (result_dict, error_msg). Fast."""
     try:
-        response = requests.post(
+        response = requests.get(
             f"{API_URL}/discover-top-events",
-            json={"limit": limit, "top_n": top_n},
-            timeout=600  # 10 minute timeout for discovery
+            timeout=15,
         )
+        if response.status_code == 503:
+            try:
+                detail = response.json().get("detail", response.text)
+            except Exception:
+                detail = response.text or "Service temporarily unavailable"
+            return None, detail
         response.raise_for_status()
-        return response.json()
+        return response.json(), None
     except requests.exceptions.RequestException as e:
         error_msg = str(e)
-        if hasattr(e, 'response') and e.response is not None:
+        if hasattr(e, "response") and e.response is not None:
             try:
                 error_detail = e.response.json()
-                if 'detail' in error_detail:
-                    error_msg = error_detail['detail']
-            except:
+                if "detail" in error_detail:
+                    error_msg = error_detail["detail"]
+            except Exception:
                 error_msg = e.response.text or str(e)
-        st.error(f"Error calling API: {error_msg}")
-        return None
+        return None, error_msg
 
 def display_event_card(event: Dict, index: int):
     """Display a single event card with aggregated metrics"""
@@ -282,6 +305,10 @@ def display_event_card(event: Dict, index: int):
                 </p>
             </div>
         """, unsafe_allow_html=True)
+        
+        # View on Polymarket button (opens event page in new tab)
+        polymarket_url = f"https://polymarket.com/event/{event['event_slug']}"
+        st.link_button("🔗 View market on Polymarket", polymarket_url, type="secondary", use_container_width=False)
         
         # Key metrics
         col1, col2, col3, col4, col5 = st.columns(5)
@@ -316,7 +343,7 @@ def display_event_card(event: Dict, index: int):
                 with col2:
                     st.metric("Capital", f"${market['capital']:.2f}")
                 with col3:
-                    st.metric("ROI", f"{market['roi_daily_pct']:.2f}%")
+                    st.metric("Daily Yield %", f"{market['roi_daily_pct']:.2f}%")
                 with col4:
                     st.metric("Midpoint", f"{market['midpoint']:.4f}")
                 
@@ -330,6 +357,23 @@ def display_event_card(event: Dict, index: int):
                     st.write(f"**Total Q:** {market['total_Q']:.2f}")
                 with col4:
                     st.write(f"**ΔQ:** {market['delta_Q']:.2f}")
+                # Per-definition metrics when available
+                liq = market.get("liquidity_usd")
+                ms = market.get("max_spread_cents")
+                min_s = market.get("min_order_size_shares")
+                cs = market.get("current_spread_cents")
+                pool = market.get("daily_reward_pool_usd")
+                depth_usd = market.get("order_book_depth_usd") or market.get("order_book_depth_2pct_usd")
+                if any(x is not None for x in (liq, ms, min_s, depth_usd, cs, pool)):
+                    st.caption("Liquidity $ | Eligible spread ±¢ | Min shares | Depth (mid ± half spread) $ | Curr. spread ±¢ | Reward Pool $")
+                    parts = []
+                    if liq is not None: parts.append(f"**Liquidity:** ${liq:.2f}")
+                    if ms is not None: parts.append(f"**Eligible spread:** ±{ms:.1f}¢")
+                    if min_s is not None: parts.append(f"**Min (shares):** {min_s}")
+                    if depth_usd is not None: parts.append(f"**Depth:** ${depth_usd:.2f}")
+                    if cs is not None: parts.append(f"**Curr. spread:** ±{cs:.2f}¢")
+                    if pool is not None: parts.append(f"**Reward Pool:** ${pool:.2f}")
+                    st.write(" | ".join(parts))
                 
                 # Recommended Orders - Similar to single event analysis
                 st.markdown("#### 📋 Recommended Orders")
@@ -415,7 +459,11 @@ def main():
                             st.info("📭 No LP-worthy markets found for this event.")
                         else:
                             st.success(f"✅ Found {len(results)} LP-worthy market(s)!")
-                            
+                            st.link_button(
+                                "🔗 View event on Polymarket",
+                                f"https://polymarket.com/event/{slug}",
+                                type="secondary",
+                            )
                             # Summary statistics with better visibility
                             st.markdown("---")
                             st.markdown("## 📈 Summary Statistics")
@@ -473,100 +521,101 @@ def main():
     with tab2:
         st.markdown("## 🚀 Discover Top Events")
         st.markdown("""
-        <div style="margin-bottom: 2rem; color: #666;">
-            Automatically discover and rank the top Polymarket events with the best liquidity farming opportunities.
-            Events are ranked by <strong>Capital Efficiency Score</strong> (Total Daily Reward / Total Capital).
+        <div style="margin-bottom: 1rem; color: #666;">
+            Top Polymarket events ranked by <strong>Capital Efficiency Score</strong>. 
+            Data is served from cache and refreshed every <strong>15 minutes</strong> on the server.
         </div>
         """, unsafe_allow_html=True)
         
-        # Configuration
-        col1, col2 = st.columns(2)
-        with col1:
-            limit = st.number_input(
-                "Events to Check",
-                min_value=50,
-                max_value=1000,
-                value=500,
-                step=50,
-                help="Number of active events to check for rewards"
-            )
-        with col2:
-            top_n = st.number_input(
-                "Top N Events",
-                min_value=10,
+        col_refresh, col_display = st.columns([1, 1])
+        with col_refresh:
+            refresh_clicked = st.button("🔄 Refresh from cache", type="primary", use_container_width=True)
+        with col_display:
+            display_top_n = st.number_input(
+                "Show top N events",
+                min_value=5,
                 max_value=200,
-                value=100,
-                step=10,
-                help="Number of top events to return"
+                value=25,
+                step=5,
+                help="Number of top events to display (data is cached server-side)",
+                key="discover_display_n",
             )
         
-        discover_button = st.button("🔍 Discover Top Events", type="primary", use_container_width=True)
+        if "discover_data" not in st.session_state or refresh_clicked:
+            with st.spinner("Loading from cache..."):
+                result, error_msg = call_discover_api()
+            st.session_state["discover_data"] = (result, error_msg)
+        result, error_msg = st.session_state["discover_data"]
         
-        if discover_button:
-            with st.spinner(f"Discovering top events... This may take several minutes. Checking {limit} events..."):
-                result = call_discover_api(limit=int(limit), top_n=int(top_n))
-            
-            if result is None:
-                st.error("Failed to discover events. Please check the API connection.")
-            elif result.get("success"):
-                top_events = result.get("top_events", [])
-                total_checked = result.get("total_events_checked", 0)
-                events_with_rewards = result.get("events_with_rewards", 0)
-                events_with_lp = result.get("events_with_lp_markets", 0)
-                processing_time = result.get("processing_time_seconds", 0)
-                
-                # Summary
-                st.success(f"✅ Discovery complete! Found {len(top_events)} top events with LP opportunities.")
-                
-                st.markdown("---")
-                st.markdown("### 📊 Discovery Summary")
-                summary_cols = st.columns(4)
-                
-                with summary_cols[0]:
-                    st.metric("Events Checked", total_checked)
-                with summary_cols[1]:
-                    st.metric("Events with Rewards", events_with_rewards)
-                with summary_cols[2]:
-                    st.metric("Events with LP Markets", events_with_lp)
-                with summary_cols[3]:
-                    st.metric("Processing Time", f"{processing_time:.1f}s")
-                
-                if not top_events:
-                    st.info("📭 No LP-worthy events found. Try increasing the limit or check back later.")
-                else:
-                    st.markdown("---")
-                    st.markdown(f"### 🏆 Top {len(top_events)} Events (Ranked by Capital Efficiency)")
-                    
-                    # Display events
-                    for idx, event in enumerate(top_events, 1):
-                        display_event_card(event, idx)
-                    
-                    # Export functionality
-                    st.markdown("### 💾 Export Data")
-                    events_df = pd.DataFrame([
-                        {
-                            "Rank": idx,
-                            "Event Title": e["event_title"],
-                            "Event Slug": e["event_slug"],
-                            "Capital Efficiency": e["capital_efficiency_score"],
-                            "Total $/Day": e["total_daily_reward"],
-                            "Total Capital": e["total_capital"],
-                            "Weighted ROI %": e["weighted_avg_roi"],
-                            "Best Market ROI %": e["best_market_roi"],
-                            "LP Markets Count": e["lp_markets_count"]
-                        }
-                        for idx, e in enumerate(top_events, 1)
-                    ])
-                    
-                    csv = events_df.to_csv(index=False)
-                    st.download_button(
-                        label="📥 Download Top Events as CSV",
-                        data=csv,
-                        file_name=f"top_events_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-                        mime="text/csv"
-                    )
-            else:
-                st.error(f"Discovery failed: {result.get('message', 'Unknown error')}")
+        if error_msg:
+            st.warning(f"**{error_msg}**")
+            if "warming" in error_msg.lower() or "503" in str(error_msg):
+                st.info("The server is filling the cache on startup. Wait ~1–3 minutes and click **Refresh from cache**.")
+            st.stop()
+        
+        if result is None:
+            st.stop()
+        
+        if not result.get("success"):
+            st.error(result.get("message", "Unknown error"))
+            st.stop()
+        
+        top_events_all = result.get("top_events", [])
+        total_checked = result.get("total_events_checked", 0)
+        events_with_rewards = result.get("events_with_rewards", 0)
+        events_with_lp = result.get("events_with_lp_markets", 0)
+        processing_time = result.get("processing_time_seconds", 0)
+        cache_updated_at = result.get("cache_updated_at")
+        
+        top_events = top_events_all[: int(display_top_n)]
+        
+        if cache_updated_at:
+            st.caption(f"📅 **Cache last updated:** {cache_updated_at} (refreshes every 15 min)")
+        
+        st.markdown("### 📊 Summary")
+        summary_cols = st.columns(4)
+        with summary_cols[0]:
+            st.metric("Events checked", total_checked)
+        with summary_cols[1]:
+            st.metric("Events with rewards", events_with_rewards)
+        with summary_cols[2]:
+            st.metric("Events with LP markets", events_with_lp)
+        with summary_cols[3]:
+            st.metric("Last run (server)", f"{processing_time:.1f}s")
+        
+        if not top_events:
+            st.info("📭 No LP-worthy events in cache. Cache may still be warming or no events matched.")
+            st.stop()
+        
+        st.success(f"✅ Showing top **{len(top_events)}** of **{len(top_events_all)}** events (ranked by capital efficiency).")
+        st.markdown("---")
+        st.markdown(f"### 🏆 Top {len(top_events)} Events")
+        
+        for idx, event in enumerate(top_events, 1):
+            display_event_card(event, idx)
+        
+        st.markdown("### 💾 Export Data")
+        events_df = pd.DataFrame([
+            {
+                "Rank": idx,
+                "Event Title": e["event_title"],
+                "Event Slug": e["event_slug"],
+                "Capital Efficiency": e["capital_efficiency_score"],
+                "Total $/Day": e["total_daily_reward"],
+                "Total Capital": e["total_capital"],
+                "Weighted ROI %": e["weighted_avg_roi"],
+                "Best Market ROI %": e["best_market_roi"],
+                "LP Markets Count": e["lp_markets_count"],
+            }
+            for idx, e in enumerate(top_events, 1)
+        ])
+        csv = events_df.to_csv(index=False)
+        st.download_button(
+            label="📥 Download visible events as CSV",
+            data=csv,
+            file_name=f"top_events_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv",
+        )
 
 if __name__ == "__main__":
     main()

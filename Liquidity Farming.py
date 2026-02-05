@@ -7,11 +7,38 @@ Original file is located at
     https://colab.research.google.com/drive/17fqlhyk_c7s3ve_QKP5qXRZuQfOT4Ti1
 """
 
+import json
+import logging
+import sys
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from dataclasses import dataclass
 
 # Reuse connections for speed when many requests are made (e.g. discover)
+# Configure larger connection pool and retry logic for concurrent requests
 _session = requests.Session()
+_retry_strategy = Retry(
+    total=3,
+    backoff_factor=0.5,
+    status_forcelist=[429, 500, 502, 503, 504],
+)
+_adapter = HTTPAdapter(
+    pool_connections=50,  # Number of connection pools
+    pool_maxsize=50,      # Max connections per pool
+    max_retries=_retry_strategy,
+)
+_session.mount("https://", _adapter)
+_session.mount("http://", _adapter)
+
+# Logging for binary market metrics
+_log = logging.getLogger("liquidity_farming.binary_market")
+_log.setLevel(logging.INFO)
+# Add a handler if none exists (ensures logs print even if basicConfig not called)
+if not _log.handlers:
+    _handler = logging.StreamHandler(sys.stdout)
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    _log.addHandler(_handler)
 
 def fetch_market_from_slug(slug: str):
     """
@@ -42,11 +69,56 @@ def extract_clob_token_ids(event_json):
     return YES_TOKEN, NO_TOKEN, rewards_max_spread, rewards_min_size
 
 def fetch_order_book(token_id: str):
+    """GET single book (legacy). Prefer fetch_order_books() for multiple tokens."""
     url = "https://clob.polymarket.com/book"
     params = {"token_id": token_id}
     r = _session.get(url, params=params, timeout=15)
     r.raise_for_status()
     return r.json()
+
+
+def fetch_order_books(token_ids: list):
+    """
+    Fetch order books for multiple token IDs via POST /books.
+    Uses one token per request (payload [{ "token_id": "<id>" }]) as per CLOB API.
+    Falls back to GET /book for that token if POST returns 404 or fails.
+    Returns list of book dicts in same order as token_ids (each has bids, asks).
+    """
+    if not token_ids:
+        return []
+    url = "https://clob.polymarket.com/books"
+    headers = {"Content-Type": "application/json"}
+    books = []
+    for tid in token_ids:
+        book = None
+        try:
+            payload = [{"token_id": tid}]
+            r = _session.post(url, json=payload, headers=headers, timeout=20)
+            r.raise_for_status()
+            data = r.json()
+            # Response can be list of one book, or single book object
+            if isinstance(data, list):
+                book = data[0] if data else {}
+            elif isinstance(data, dict) and ("bids" in data or "asks" in data):
+                book = data
+            elif isinstance(data, dict):
+                book = data.get(tid) or data.get("book") or {}
+            else:
+                book = {}
+        except Exception as e:
+            _log.warning("POST /books failed for token %s..., fallback GET /book: %s", tid[:20] if len(tid) > 20 else tid, e)
+            try:
+                book = fetch_order_book(tid)
+            except Exception as e2:
+                _log.warning("GET /book also failed for token %s...: %s", tid[:20] if len(tid) > 20 else tid, e2)
+                book = {}
+        if book is None:
+            book = {}
+        # Validate book has data
+        if not book.get("bids") and not book.get("asks"):
+            _log.debug("Empty order book for token %s...", tid[:20] if len(tid) > 20 else tid)
+        books.append(book)
+    return books
 
 def normalize_side(side):
     out = []
@@ -179,6 +251,82 @@ def compute_total_Q(yes_book, no_book, midpoint, max_spread):
     )
     total_Q = Q_min(Q_one, Q_two, midpoint)
     return total_Q, Q_one, Q_two
+
+
+def compute_current_spread_cents(yes_book, no_book):
+    """
+    Current Spread: (±) x cents — half the spread from midpoint for ± representation.
+    Full spread = (best_ask - best_bid), we return half for ± display.
+    Returns spread in cents (on a $1 contract).
+    """
+    yes_bid, yes_ask = best_bid_ask(yes_book)
+    if yes_bid is not None and yes_ask is not None:
+        return (yes_ask - yes_bid) * 100 / 2  # Half spread for ± representation
+    no_bid, no_ask = best_bid_ask(no_book)
+    if no_book and no_bid is not None and no_ask is not None:
+        # NO spread in YES terms: (1-no_bid) is best YES ask, (1-no_ask) is best YES bid
+        return ((1 - no_ask) - (1 - no_bid)) * 100 / 2  # Half spread for ± representation
+    return 0.0
+
+
+def compute_liquidity_usd(yes_book, no_book, midpoint, max_spread):
+    """
+    Liquidity (Q-score) in USD: summation of all Qualified (eligible for rewards)
+    open orders in dollar value, considering spread. Only orders within max_spread count.
+    """
+    total_usd = 0.0
+    yes_bids = normalize_side(yes_book.get("bids", []))
+    yes_asks = normalize_side(yes_book.get("asks", []))
+    no_bids = normalize_side(no_book.get("bids", []))
+    no_asks = normalize_side(no_book.get("asks", []))
+    for price, size in yes_bids:
+        s = spread_from_mid(price, midpoint)
+        if s <= max_spread:
+            total_usd += price * size
+    for price, size in yes_asks:
+        s = spread_from_mid(price, midpoint)
+        if s <= max_spread:
+            total_usd += price * size
+    for price, size in no_asks:
+        s = spread_from_mid(1 - price, midpoint)
+        if s <= max_spread:
+            total_usd += (1 - price) * size
+    for price, size in no_bids:
+        s = spread_from_mid(1 - price, midpoint)
+        if s <= max_spread:
+            total_usd += (1 - price) * size
+    return total_usd
+
+
+def compute_order_book_depth_usd(yes_book, no_book, midpoint, pct):
+    """
+    Order book depth in USD: cumulative value of bids and asks within ±pct of mid-price.
+    pct is a fraction (e.g. 0.02 for ±2%).
+    """
+    low, high = midpoint - pct, midpoint + pct
+    total_usd = 0.0
+    yes_bids = normalize_side(yes_book.get("bids", []))
+    yes_asks = normalize_side(yes_book.get("asks", []))
+    no_bids = normalize_side(no_book.get("bids", []))
+    no_asks = normalize_side(no_book.get("asks", []))
+    for price, size in yes_bids + yes_asks:
+        if low <= price <= high:
+            total_usd += price * size
+    for price, size in no_bids + no_asks:
+        yes_equiv = 1 - price
+        if low <= yes_equiv <= high:
+            total_usd += (1 - price) * size
+    return total_usd
+
+
+def compute_order_book_depth_half_spread_usd(yes_book, no_book, midpoint, max_spread_cents):
+    """
+    Depth: sum of all open orders (buy and sell) from midpoint - half_eligible_spread
+    to midpoint + half_eligible_spread. E.g. eligible spread 4 → half 2; midpoint 0.15
+    → range [0.13, 0.17]. max_spread_cents is in cents (e.g. 4); half in price = max_spread_cents/200.
+    """
+    half_spread_pct = (max_spread_cents / 2) / 100  # e.g. 4 cents → 0.02
+    return compute_order_book_depth_usd(yes_book, no_book, midpoint, half_spread_pct)
 
 def compute_your_delta_Q(
     yes_book,
@@ -411,11 +559,19 @@ if __name__ == "__main__":
         slug="who-will-trump-nominate-as-fed-chair"
     )
 
+def _parse_float(v, default=None):
+    if v is None:
+        return default
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def analyze_binary_market(market):
     question = market["question"]
 
     # --- Extract tokens ---
-    import json
     token_ids = market["clobTokenIds"]
     if isinstance(token_ids, str):
         token_ids = json.loads(token_ids)
@@ -424,13 +580,36 @@ def analyze_binary_market(market):
 
     rewards_daily_rate = market["clobRewards"][0]["rewardsDailyRate"]
     min_size = market["rewardsMinSize"]
-    max_spread = market["rewardsMaxSpread"]
+    # Eligible spread = greatest integer of rewardsMaxSpread (e.g. 3.5 → 3 cents)
+    raw_max_spread = market["rewardsMaxSpread"]
+    eligible_spread_cents = int(raw_max_spread)  # floor
+    max_spread = float(eligible_spread_cents)  # use for Q/depth/liquidity (in cents)
 
-    # --- Fetch order books ---
-    yes_book = fetch_order_book(YES_TOKEN)
-    no_book  = fetch_order_book(NO_TOKEN)
+    # --- Volume & liquidity from Gamma market response ---
+    volume_24h = _parse_float(
+        market.get("volume24hr") or market.get("volume24hrClob")
+    )
+    liquidity_gamma = _parse_float(
+        market.get("liquidityNum") or market.get("liquidity")
+    )
+    vol_liq_ratio = None
+    if volume_24h is not None and liquidity_gamma is not None and liquidity_gamma > 0:
+        vol_liq_ratio = round(volume_24h / liquidity_gamma, 2)
 
-    # --- Compute midpoint (robust) ---
+    # --- Current spread from Gamma (market.spread in decimal price; *100 = cents, /2 for ± representation) ---
+    gamma_spread = market.get("spread")
+    current_spread_cents_from_gamma = None
+    if gamma_spread is not None:
+        current_spread_cents_from_gamma = _parse_float(gamma_spread)
+        if current_spread_cents_from_gamma is not None:
+            current_spread_cents_from_gamma = current_spread_cents_from_gamma * 100 / 2  # price → cents, half for ±
+
+    # --- Fetch order books via POST /books (one token per request; fallback GET /book per token) ---
+    books = fetch_order_books([YES_TOKEN, NO_TOKEN])
+    yes_book = books[0] if len(books) > 0 else {}
+    no_book = books[1] if len(books) > 1 else {}
+
+    # --- Compute midpoint: (bestAsk + bestBid) / 2 ---
     midpoint = compute_midpoint(
         yes_book,
         no_book,
@@ -471,8 +650,39 @@ def analyze_binary_market(market):
 
     capital = capital_required(orders)
 
-    # Calculate ROI
+    # Calculate ROI (Daily Yield: % of money made in 1 day out of total capital invested)
     roi_daily_pct = (100 * expected_usd / capital) if capital > 0 else 0
+
+    # --- Metrics per definitions ---
+    daily_reward_pool_usd = rewards_daily_rate  # Daily Reward Pool ($)
+    # Liquidity = sum of orders from midpoint ± eligible spread (both sides)
+    liquidity_usd = compute_liquidity_usd(yes_book, no_book, midpoint, max_spread)
+    max_spread_cents = eligible_spread_cents  # Eligible spread (greatest integer of rewardsMaxSpread)
+    min_order_size_shares = int(min_size)  # Min Order Size (# shares)
+    # Depth = sum of all orders from midpoint ± (eligible_spread/2) on both sides
+    order_book_depth_usd = compute_order_book_depth_half_spread_usd(yes_book, no_book, midpoint, max_spread_cents)
+    order_book_depth_2pct_usd = compute_order_book_depth_usd(yes_book, no_book, midpoint, 0.02)  # legacy
+    order_book_depth_5pct_usd = compute_order_book_depth_usd(yes_book, no_book, midpoint, 0.05)  # legacy
+    # Current spread: from Gamma market.spread (cents) if available, else best ask − best bid from book
+    if current_spread_cents_from_gamma is not None:
+        current_spread_cents = current_spread_cents_from_gamma
+    else:
+        current_spread_cents = compute_current_spread_cents(yes_book, no_book)
+
+    # --- Log all metrics for verification (print to stdout for immediate visibility) ---
+    vol_str = f"${volume_24h:.2f}" if volume_24h is not None else "N/A"
+    liq_gamma_str = f"${liquidity_gamma:.2f}" if liquidity_gamma is not None else "N/A"
+    vol_liq_str = f"{vol_liq_ratio}x" if vol_liq_ratio is not None else "N/A"
+    log_msg = (
+        f"[METRICS] {question[:50]}...\n"
+        f"  midpoint={midpoint:.4f} | eligible_spread={max_spread_cents}¢ | current_spread={current_spread_cents:.2f}¢\n"
+        f"  depth (mid±half_spread)=${order_book_depth_usd:.2f} | liquidity (mid±spread)=${liquidity_usd:.2f}\n"
+        f"  volume_24h={vol_str} | liquidity_gamma={liq_gamma_str} | vol/liq={vol_liq_str}\n"
+        f"  daily_reward_pool=${daily_reward_pool_usd:.2f} | min_size={min_order_size_shares} shares\n"
+        f"  roi_daily={roi_daily_pct:.2f}% | expected_usd/day=${expected_usd:.2f} | capital=${capital:.2f}"
+    )
+    print(log_msg, flush=True)
+    _log.info(log_msg.replace("\n", " | "))
 
     # --- Filter out useless markets ---
     if result["delta_Q"] <= 0 or expected_usd <= 0:
@@ -494,7 +704,18 @@ def analyze_binary_market(market):
         "delta_Q": result["delta_Q"],
         "expected_usd_per_day": expected_usd,
         "capital": capital,
-        "roi_daily_pct": roi_daily_pct
+        "roi_daily_pct": roi_daily_pct,
+        "daily_reward_pool_usd": daily_reward_pool_usd,
+        "liquidity_usd": liquidity_usd,
+        "max_spread_cents": max_spread_cents,
+        "min_order_size_shares": min_order_size_shares,
+        "order_book_depth_usd": order_book_depth_usd,
+        "order_book_depth_2pct_usd": order_book_depth_2pct_usd,
+        "order_book_depth_5pct_usd": order_book_depth_5pct_usd,
+        "current_spread_cents": current_spread_cents,
+        "volume_24h": volume_24h,
+        "liquidity_gamma": liquidity_gamma,
+        "vol_liq_ratio": vol_liq_ratio,
     }
 
 def analyze_event(slug):

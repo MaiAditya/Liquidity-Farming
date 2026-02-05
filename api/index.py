@@ -97,6 +97,17 @@ class MarketResult(BaseModel):
     expected_usd_per_day: float
     capital: float
     roi_daily_pct: float
+    daily_reward_pool_usd: float = 0.0
+    liquidity_usd: float = 0.0
+    max_spread_cents: float = 0.0
+    min_order_size_shares: int = 0
+    order_book_depth_usd: float = 0.0
+    order_book_depth_2pct_usd: float = 0.0
+    order_book_depth_5pct_usd: float = 0.0
+    current_spread_cents: float = 0.0
+    volume_24h: Optional[float] = None
+    liquidity_gamma: Optional[float] = None
+    vol_liq_ratio: Optional[float] = None
 
 class AnalyzeResponse(BaseModel):
     success: bool
@@ -113,6 +124,9 @@ class EventAnalysisResult(BaseModel):
     lp_markets_count: int
     best_market_roi: float
     markets: List[MarketResult]
+    volume_24h: Optional[float] = None
+    liquidity_gamma: Optional[float] = None
+    vol_liq_ratio: Optional[float] = None
 
 class DiscoverEventsRequest(BaseModel):
     limit: Optional[int] = 500
@@ -209,10 +223,39 @@ def analyze_event_aggregated(slug: str, event_title: str = None):
                     delta_Q=r["delta_Q"],
                     expected_usd_per_day=r["expected_usd_per_day"],
                     capital=r["capital"],
-                    roi_daily_pct=r["roi_daily_pct"]
+                    roi_daily_pct=r["roi_daily_pct"],
+                    daily_reward_pool_usd=r.get("daily_reward_pool_usd", 0),
+                    liquidity_usd=r.get("liquidity_usd", 0),
+                    max_spread_cents=r.get("max_spread_cents", 0),
+                    min_order_size_shares=r.get("min_order_size_shares", 0),
+                    order_book_depth_usd=r.get("order_book_depth_usd", 0),
+                    order_book_depth_2pct_usd=r.get("order_book_depth_2pct_usd", 0),
+                    order_book_depth_5pct_usd=r.get("order_book_depth_5pct_usd", 0),
+                    current_spread_cents=r.get("current_spread_cents", 0),
+                    volume_24h=r.get("volume_24h"),
+                    liquidity_gamma=r.get("liquidity_gamma"),
+                    vol_liq_ratio=r.get("vol_liq_ratio"),
                 ))
             except Exception as e:
                 continue
+        
+        volume_24h = None
+        liquidity_gamma = None
+        vol_liq_ratio = None
+        try:
+            event = liquidity_farming.fetch_market_from_slug(slug)
+            volume_24h = event.get("volume24hr") or event.get("volume24h") or event.get("volume")
+            liquidity_gamma = event.get("liquidity")
+            if volume_24h is not None and isinstance(volume_24h, str):
+                try: volume_24h = float(volume_24h)
+                except (TypeError, ValueError): volume_24h = None
+            if liquidity_gamma is not None and isinstance(liquidity_gamma, str):
+                try: liquidity_gamma = float(liquidity_gamma)
+                except (TypeError, ValueError): liquidity_gamma = None
+            if volume_24h is not None and liquidity_gamma is not None and liquidity_gamma > 0:
+                vol_liq_ratio = round(volume_24h / liquidity_gamma, 2)
+        except Exception:
+            pass
         
         return EventAnalysisResult(
             event_slug=slug,
@@ -223,7 +266,10 @@ def analyze_event_aggregated(slug: str, event_title: str = None):
             weighted_avg_roi=weighted_avg_roi,
             lp_markets_count=len(market_result_models),
             best_market_roi=best_market_roi,
-            markets=market_result_models
+            markets=market_result_models,
+            volume_24h=volume_24h,
+            liquidity_gamma=liquidity_gamma,
+            vol_liq_ratio=vol_liq_ratio,
         )
     except Exception as e:
         return None
@@ -298,7 +344,18 @@ def analyze_event_endpoint(request: AnalyzeRequest):
                     delta_Q=r["delta_Q"],
                     expected_usd_per_day=r["expected_usd_per_day"],
                     capital=r["capital"],
-                    roi_daily_pct=r["roi_daily_pct"]
+                    roi_daily_pct=r["roi_daily_pct"],
+                    daily_reward_pool_usd=r.get("daily_reward_pool_usd", 0),
+                    liquidity_usd=r.get("liquidity_usd", 0),
+                    max_spread_cents=r.get("max_spread_cents", 0),
+                    min_order_size_shares=r.get("min_order_size_shares", 0),
+                    order_book_depth_usd=r.get("order_book_depth_usd", 0),
+                    order_book_depth_2pct_usd=r.get("order_book_depth_2pct_usd", 0),
+                    order_book_depth_5pct_usd=r.get("order_book_depth_5pct_usd", 0),
+                    current_spread_cents=r.get("current_spread_cents", 0),
+                    volume_24h=r.get("volume_24h"),
+                    liquidity_gamma=r.get("liquidity_gamma"),
+                    vol_liq_ratio=r.get("vol_liq_ratio"),
                 ))
             except Exception as e:
                 continue
